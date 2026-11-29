@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/openpak/ps5-common/accountcore"
 	"github.com/openpak/ps5-common/oauth"
 	"openpak/ps5-trophy/internal/api"
 	"openpak/ps5-trophy/internal/config"
@@ -45,6 +46,15 @@ func main() {
 		st, sets = ach, ach
 		log.Info("earned trophies stored in the achievements core", "addr", cfg.AchievementsAddr)
 	}
+	var core accountcore.Core
+	if cfg.CoreURL != "" {
+		c, err := accountcore.New(cfg.CoreURL, cfg.CoreToken, nil)
+		if err != nil {
+			log.Error("account core", "err", err)
+			os.Exit(2)
+		}
+		core = c
+	}
 	if cfg.SetsDir != "" {
 		n, err := store.LoadDir(sets, cfg.SetsDir)
 		if err != nil {
@@ -53,7 +63,7 @@ func main() {
 		}
 		log.Info("trophy sets loaded", "files", n)
 	}
-	a := &api.Server{St: st, Verifier: signer, InternalKey: cfg.InternalKey, Log: log}
+	a := &api.Server{St: st, Core: core, Verifier: signer, InternalKey: cfg.InternalKey, Log: log}
 	srv := &http.Server{Addr: cfg.Addr, Handler: a.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

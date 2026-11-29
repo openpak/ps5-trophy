@@ -1,8 +1,10 @@
 // Package store holds trophy-set definitions and per-account earnings behind
-// the Store interface. Memory is the implementation; sets load from JSON files.
+// the Store interface. Achievements fronts the OpenPak achievements core in
+// production; Memory serves unit tests and PS5_DEV_MEMORY=1.
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,11 +77,11 @@ type Store interface {
 	AddSet(Set) error
 	Set(npCommID string) (Set, bool)
 	Sets() []Set // sorted by npCommunicationId
-	Unlock(account, npCommID string, trophyID int, at time.Time) error
+	Unlock(ctx context.Context, account, npCommID string, trophyID int, at time.Time) error
 	// Earnings returns the account's earned trophies of one set, by trophy id.
-	Earnings(account, npCommID string) map[int]Earned
+	Earnings(ctx context.Context, account, npCommID string) (map[int]Earned, error)
 	// Played returns the ids of the sets the account has earned something in.
-	Played(account string) []string
+	Played(ctx context.Context, account string) ([]string, error)
 }
 
 // Validate checks a set and fills defaults.
@@ -157,50 +159,59 @@ func LoadFile(st interface{ AddSet(Set) error }, path string) error {
 	return nil
 }
 
-// Memory is the in-memory Store.
-type Memory struct {
+// Catalog holds read-only trophy-set definitions loaded from JSON files. It holds no player state.
+type Catalog struct {
 	mu   sync.RWMutex
 	sets map[string]Set
-	earn map[string]map[string]map[int]Earned // account -> set -> trophy
 }
 
-// NewMemory returns an empty Memory store.
-func NewMemory() *Memory {
-	return &Memory{sets: map[string]Set{}, earn: map[string]map[string]map[int]Earned{}}
+// NewCatalog returns an empty Catalog.
+func NewCatalog() *Catalog {
+	return &Catalog{sets: map[string]Set{}}
 }
 
-func (m *Memory) AddSet(s Set) error {
+func (c *Catalog) AddSet(s Set) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.sets[s.NpCommunicationID] = s
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sets[s.NpCommunicationID] = s
 	return nil
 }
 
-func (m *Memory) Set(id string) (Set, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	s, ok := m.sets[id]
+func (c *Catalog) Set(id string) (Set, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	s, ok := c.sets[id]
 	return s, ok
 }
 
-func (m *Memory) Sets() []Set {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]Set, 0, len(m.sets))
-	for _, s := range m.sets {
+func (c *Catalog) Sets() []Set {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]Set, 0, len(c.sets))
+	for _, s := range c.sets {
 		out = append(out, s)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].NpCommunicationID < out[j].NpCommunicationID })
 	return out
 }
 
-func (m *Memory) Unlock(account, id string, trophyID int, at time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	s, ok := m.sets[id]
+// Memory is the in-memory Store for unit tests and PS5_DEV_MEMORY=1.
+type Memory struct {
+	*Catalog
+	emu  sync.RWMutex
+	earn map[string]map[string]map[int]Earned // account -> set -> trophy
+}
+
+// NewMemory returns an empty Memory store.
+func NewMemory() *Memory {
+	return &Memory{Catalog: NewCatalog(), earn: map[string]map[string]map[int]Earned{}}
+}
+
+func (m *Memory) Unlock(_ context.Context, account, id string, trophyID int, at time.Time) error {
+	s, ok := m.Set(id)
 	if !ok {
 		return ErrNoSet
 	}
@@ -215,6 +226,8 @@ func (m *Memory) Unlock(account, id string, trophyID int, at time.Time) error {
 	if !found {
 		return ErrNoTrophy
 	}
+	m.emu.Lock()
+	defer m.emu.Unlock()
 	if m.earn[account] == nil {
 		m.earn[account] = map[string]map[int]Earned{}
 	}
@@ -227,19 +240,19 @@ func (m *Memory) Unlock(account, id string, trophyID int, at time.Time) error {
 	return nil
 }
 
-func (m *Memory) Earnings(account, id string) map[int]Earned {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+func (m *Memory) Earnings(_ context.Context, account, id string) (map[int]Earned, error) {
+	m.emu.RLock()
+	defer m.emu.RUnlock()
 	out := map[int]Earned{}
 	for k, v := range m.earn[account][id] {
 		out[k] = v
 	}
-	return out
+	return out, nil
 }
 
-func (m *Memory) Played(account string) []string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+func (m *Memory) Played(_ context.Context, account string) ([]string, error) {
+	m.emu.RLock()
+	defer m.emu.RUnlock()
 	var out []string
 	for id, e := range m.earn[account] {
 		if len(e) > 0 {
@@ -247,5 +260,5 @@ func (m *Memory) Played(account string) []string {
 		}
 	}
 	sort.Strings(out)
-	return out
+	return out, nil
 }

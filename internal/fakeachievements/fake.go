@@ -1,7 +1,7 @@
 // Package fakeachievements is an in-process openpak.achievements.v1.Achievements gRPC server for
-// tests: unlocks live in memory, the first recorded time and the fill-once grade follow the real
-// service, titles map by (network, native id) with PlayStation communication ids registering
-// themselves, and the x-internal-key check is mirrored.
+// tests: unlocks and catalogues live in memory, the first recorded time and the fill-once grade
+// follow the real service, titles map by (network, native id) with PlayStation communication ids
+// registering themselves, and the x-internal-key check is mirrored.
 package fakeachievements
 
 import (
@@ -32,15 +32,21 @@ type Fake struct {
 	pb.UnimplementedAchievementsServer
 	Key string
 	// Down makes every call fail Unavailable.
-	Down  bool
-	mu    sync.Mutex
-	maps  map[string]string          // network|native -> title
-	rows  map[string]map[string]*row // account|title -> achievement -> row
-	Calls int                        // Unlock calls
+	Down       bool
+	mu         sync.Mutex
+	maps       map[string]string          // network|native -> title
+	rows       map[string]map[string]*row // account|title -> achievement -> row
+	Catalogues map[string]int             // title -> item count uploaded via UpsertCatalogue
+	Calls      int                        // Unlock calls
 }
 
 func New(apiKey string) *Fake {
-	return &Fake{Key: apiKey, maps: map[string]string{}, rows: map[string]map[string]*row{}}
+	return &Fake{
+		Key:        apiKey,
+		maps:       map[string]string{},
+		rows:       map[string]map[string]*row{},
+		Catalogues: map[string]int{},
+	}
 }
 
 // Map joins a native id to a title key, like the real MapTitle.
@@ -96,6 +102,17 @@ func (f *Fake) title(ref *pb.TitleRef) string {
 	return t
 }
 
+func (f *Fake) UpsertCatalogue(ctx context.Context, req *pb.UpsertCatalogueRequest) (*pb.UpsertCatalogueResponse, error) {
+	if err := f.check(ctx); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	title := f.title(req.GetRef())
+	f.Catalogues[title] = len(req.GetItems())
+	return &pb.UpsertCatalogueResponse{Title: title, Items: uint32(len(req.GetItems()))}, nil
+}
+
 func (f *Fake) Unlock(ctx context.Context, req *pb.UnlockRequest) (*pb.UnlockResponse, error) {
 	if err := f.check(ctx); err != nil {
 		return nil, err
@@ -134,6 +151,14 @@ func (f *Fake) ListUnlocks(ctx context.Context, req *pb.ListUnlocksRequest) (*pb
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	net := req.GetRef().GetNetwork()
+	wantTitle := ""
+	if req.GetRef().GetTitle() != "" {
+		t, ok := f.maps[net+"|"+req.GetRef().GetTitle()]
+		if !ok {
+			return &pb.ListUnlocksResponse{}, nil
+		}
+		wantTitle = t
+	}
 	native := map[string]string{} // title -> lowest native id on the network
 	for k, t := range f.maps {
 		n, id, _ := strings.Cut(k, "|")
@@ -151,6 +176,9 @@ func (f *Fake) ListUnlocks(ctx context.Context, req *pb.ListUnlocksRequest) (*pb
 	sort.Strings(keys)
 	for _, k := range keys {
 		title := strings.TrimPrefix(k, req.GetAccount()+"|")
+		if wantTitle != "" && title != wantTitle {
+			continue
+		}
 		if native[title] == "" {
 			continue
 		}

@@ -1,5 +1,9 @@
 # Changelog: ps5-trophy
 
+## v0.2.0 (2026-11-29)
+
+- Core-backed hardening (`openpak/prds#54`): removed in-memory earn map from `store.Achievements` (zero player state in memory), added `UpsertCatalogue` on set load, propagated core errors as `502 Bad Gateway`, raised gRPC receive cap to 32 MiB, and wired `account` core PSN ID -> core UUID resolution.
+
 ## v0.1.0 (2026-11-03)
 
 - 2026-11-03: earned trophies are stored in the achievements core (`store.Achievements`, network `np`, like np-trophy); set

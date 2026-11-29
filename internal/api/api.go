@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/openpak/ps5-common/accountcore"
 	"github.com/openpak/ps5-common/httpx"
 	"github.com/openpak/ps5-common/oauth"
 	"openpak/ps5-trophy/internal/store"
@@ -20,6 +22,7 @@ const prefix = "/api/trophy/v1"
 // Server is the trophy API.
 type Server struct {
 	St          store.Store
+	Core        accountcore.Core // optional; resolves PSN decimal account ids -> core UUIDs
 	Verifier    oauth.Verifier
 	InternalKey string // empty disables /internal/unlock
 	Log         *slog.Logger
@@ -54,15 +57,28 @@ func (s *Server) catchAll(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteError(w, http.StatusNotFound, 2240526, "Resource not found")
 }
 
-// account resolves {acct}: "me" is the token's account.
-func account(r *http.Request) string {
-	a := r.PathValue("acct")
-	if a == "me" {
-		if c, ok := oauth.FromContext(r.Context()); ok {
-			return c.AccountID
+// resolveAccount resolves raw ("me" -> token's account) into the storage account id
+// (core UUID when Core is configured) and returns the wire display id alongside it.
+func (s *Server) resolveAccount(w http.ResponseWriter, ctx context.Context, raw string) (wireID, coreID string, ok bool) {
+	wireID = raw
+	if wireID == "me" {
+		if c, found := oauth.FromContext(ctx); found {
+			wireID = c.AccountID
 		}
 	}
-	return a
+	if s.Core == nil {
+		return wireID, wireID, true
+	}
+	cid, err := accountcore.ResolveCoreAccount(ctx, s.Core, wireID)
+	if err != nil {
+		if accountcore.IsNotFound(err) {
+			httpx.WriteError(w, http.StatusNotFound, 2240526, "Resource not found")
+		} else {
+			httpx.WriteError(w, http.StatusBadGateway, 2240001, "Account service unavailable")
+		}
+		return "", "", false
+	}
+	return wireID, cid, true
 }
 
 func page(r *http.Request, def int) (limit, offset int) {
@@ -146,9 +162,17 @@ func progress(nDef, nGot int) int {
 }
 
 func (s *Server) userTitles(w http.ResponseWriter, r *http.Request) {
-	acct := account(r)
+	ctx := r.Context()
+	_, acct, ok := s.resolveAccount(w, ctx, r.PathValue("acct"))
+	if !ok {
+		return
+	}
 	limit, offset := page(r, 800)
-	ids := s.St.Played(acct)
+	ids, err := s.St.Played(ctx, acct)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadGateway, 2240001, "Trophy storage unavailable")
+		return
+	}
 	lo, hi, next, prev := window(len(ids), limit, offset)
 	titles := []map[string]any{}
 	for _, id := range ids[lo:hi] {
@@ -156,7 +180,11 @@ func (s *Server) userTitles(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
-		earned := s.St.Earnings(acct, id)
+		earned, err := s.St.Earnings(ctx, acct, id)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadGateway, 2240001, "Trophy storage unavailable")
+			return
+		}
 		def, got, nDef, nGot, last := tally(set, earned, "")
 		titles = append(titles, map[string]any{
 			"npServiceName": set.NpServiceName, "npCommunicationId": set.NpCommunicationID,
@@ -178,14 +206,28 @@ func (s *Server) userTitles(w http.ResponseWriter, r *http.Request) {
 
 // summary: level and tier are an approximation (see docs/protocol.md).
 func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
-	acct := account(r)
+	ctx := r.Context()
+	wireID, acct, ok := s.resolveAccount(w, ctx, r.PathValue("acct"))
+	if !ok {
+		return
+	}
+	ids, err := s.St.Played(ctx, acct)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadGateway, 2240001, "Trophy storage unavailable")
+		return
+	}
 	var total counts
-	for _, id := range s.St.Played(acct) {
+	for _, id := range ids {
 		set, ok := s.St.Set(id)
 		if !ok {
 			continue
 		}
-		_, got, _, _, _ := tally(set, s.St.Earnings(acct, id), "")
+		earned, err := s.St.Earnings(ctx, acct, id)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadGateway, 2240001, "Trophy storage unavailable")
+			return
+		}
+		_, got, _, _, _ := tally(set, earned, "")
 		total.Bronze += got.Bronze
 		total.Silver += got.Silver
 		total.Gold += got.Gold
@@ -194,7 +236,7 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 	pts := total.points()
 	level := min(1+pts/200, 999)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"accountId": acct, "trophyLevel": level, "progress": pts % 200 / 2,
+		"accountId": wireID, "trophyLevel": level, "progress": pts % 200 / 2,
 		"tier": min(1+(level-1)/100, 10), "earnedTrophies": total,
 	})
 }
@@ -227,11 +269,20 @@ func (s *Server) groups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) userGroups(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	set, ok := s.set(w, r)
 	if !ok {
 		return
 	}
-	earned := s.St.Earnings(account(r), set.NpCommunicationID)
+	_, acct, ok := s.resolveAccount(w, ctx, r.PathValue("acct"))
+	if !ok {
+		return
+	}
+	earned, err := s.St.Earnings(ctx, acct, set.NpCommunicationID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadGateway, 2240001, "Trophy storage unavailable")
+		return
+	}
 	def, got, nDef, nGot, last := tally(set, earned, "")
 	gs := []map[string]any{}
 	for _, g := range set.Groups {
@@ -265,6 +316,7 @@ func (s *Server) trophies(w http.ResponseWriter, r *http.Request) { s.trophyList
 func (s *Server) userTrophies(w http.ResponseWriter, r *http.Request) { s.trophyList(w, r, true) }
 
 func (s *Server) trophyList(w http.ResponseWriter, r *http.Request, user bool) {
+	ctx := r.Context()
 	set, ok := s.set(w, r)
 	if !ok {
 		return
@@ -278,7 +330,16 @@ func (s *Server) trophyList(w http.ResponseWriter, r *http.Request, user bool) {
 	lo, hi, next, prev := window(len(list), limit, offset)
 	var earned map[int]store.Earned
 	if user {
-		earned = s.St.Earnings(account(r), set.NpCommunicationID)
+		_, acct, ok := s.resolveAccount(w, ctx, r.PathValue("acct"))
+		if !ok {
+			return
+		}
+		var err error
+		earned, err = s.St.Earnings(ctx, acct, set.NpCommunicationID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadGateway, 2240001, "Trophy storage unavailable")
+			return
+		}
 	}
 	rows := make([]map[string]any, 0, hi-lo)
 	for _, t := range list[lo:hi] {
@@ -328,7 +389,12 @@ func (s *Server) internalUnlock(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, 2240001, "Bad request")
 		return
 	}
-	if err := s.St.Unlock(req.AccountID, req.NpCommunicationID, req.TrophyID, s.Now()); err != nil {
+	ctx := r.Context()
+	_, acct, ok := s.resolveAccount(w, ctx, req.AccountID)
+	if !ok {
+		return
+	}
+	if err := s.St.Unlock(ctx, acct, req.NpCommunicationID, req.TrophyID, s.Now()); err != nil {
 		if errors.Is(err, store.ErrNoSet) || errors.Is(err, store.ErrNoTrophy) {
 			httpx.WriteError(w, http.StatusNotFound, 2240526, err.Error())
 		} else {
